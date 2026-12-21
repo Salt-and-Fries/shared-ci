@@ -1,0 +1,128 @@
+name: Hosted validation
+on:
+  workflow_call:
+    inputs:
+      java:
+        type: string
+        default: ''
+      gradle:
+        description: Set to wrapper or to a Gradle version for projects without a wrapper
+        type: string
+        default: ''
+      node:
+        type: string
+        default: ''
+      python:
+        type: string
+        default: ''
+      dotnet:
+        type: string
+        default: ''
+      suite:
+        description: Name of a checked-in .github/ci/<suite>.sh script
+        type: string
+        default: validate
+      display:
+        description: Use Xvfb and software rendering for client or UI tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record exact checkout
+        shell: bash
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "Tested revision: $actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$actual" = "$GITHUB_SHA"
+      - if: inputs.java != ''
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java }}
+      - if: inputs.gradle != ''
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: ${{ inputs.gradle != 'wrapper' && inputs.gradle || '' }}
+          cache-provider: basic
+          validate-wrappers: true
+          cache-read-only: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - if: inputs.node != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node }}
+          cache: ${{ hashFiles('package-lock.json') != '' && 'npm' || '' }}
+      - if: inputs.python != ''
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python }}
+      - if: inputs.dotnet != ''
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ inputs.dotnet }}
+      - name: Run project checks
+        timeout-minutes: 33
+        shell: bash
+        env:
+          SUITE: ${{ inputs.suite }}
+          VIRTUAL_DISPLAY: ${{ inputs.display }}
+        run: |
+          [[ "$SUITE" =~ ^[a-z][a-z0-9-]{0,39}$ ]] || exit 2
+          script=".github/ci/$SUITE.sh"
+          test -s "$script" || { echo "::error::Missing $script"; exit 2; }
+          if [[ -f gradlew ]]; then chmod +x gradlew; fi
+          if [[ "$VIRTUAL_DISPLAY" = true ]]; then
+            export LIBGL_ALWAYS_SOFTWARE=1
+            exec xvfb-run -a bash -euo pipefail "$script"
+          fi
+          exec bash -euo pipefail "$script"
+      - name: Collect test reports and redacted crash diagnostics
+        if: always() && !cancelled()
+        shell: python
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          import os, re, tempfile
+          from pathlib import Path
+          out = Path(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"]))
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"EVIDENCE_DIR={out}", file=env)
+          (out / "result.txt").write_text(f"{os.environ['GITHUB_SHA']} {os.environ['RESULT']}\n")
+          size = 0
+          for base, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "venv")]
+              for name in files:
+                  path = Path(base, name)
+                  report = ("test-results" in path.parts or "ci-reports" in path.parts or
+                            "surefire-reports" in path.parts or "crash-reports" in path.parts or
+                            name.startswith(("hs_err_pid", "junit-")) or name == "junit.xml")
+                  if not report or path.suffix not in (".xml", ".txt", ".log", ".json") or path.is_symlink():
+                      continue
+                  if not path.is_file() or path.stat().st_size > 4_000_000:
+                      continue
+                  size += path.stat().st_size
+                  if size > 24_000_000:
+                      raise SystemExit("Diagnostic limit exceeded. Narrow the report set.")
+                  body = path.read_text(errors="replace")
+                  body = re.sub(r"(?im)^.*(?:authorization|password|access[_-]?token|api[_-]?key|secret|sessionid|bearer ).*$", "[redacted]", body)
+                  body = re.sub(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+", "[redacted]", body)
+                  dest = out / path
+                  dest.parent.mkdir(exist_ok=True, parents=True)
+                  dest.write_text(body)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && !cancelled() && env.EVIDENCE_DIR != ''
+        with:
+          name: evidence-${{ inputs.suite }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE_DIR }}
+          retention-days: 5
+          if-no-files-found: error

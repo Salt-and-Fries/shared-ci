@@ -1,0 +1,21 @@
+name: Validate CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    name: Hosted CI
+    uses: ./.github/workflows/validate.yml
+    with:
+      java: '21'
+      node: '22'
+      python: '3.12'
+      gradle: '8.14.3'
+      display: true
