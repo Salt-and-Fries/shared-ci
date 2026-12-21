@@ -1,0 +1,4 @@
+# actionlint uses this key for all custom runner names, including hosted larger runners.
+self-hosted-runner:
+  labels:
+    - linux-gpu
